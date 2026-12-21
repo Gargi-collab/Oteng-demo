@@ -26,6 +26,7 @@ class GradeReport:
     needs_review: bool = False
     review_reason: str = ""
     notes: list[str] = field(default_factory=list)
+    method_label: str = "Method detected"
 
     @property
     def total(self) -> float:
@@ -50,5 +51,5 @@ class GradeReport:
             lines += ["", "**What went well**"] + [f"- {s}" for s in self.strengths]
         if self.next_steps:
             lines += ["", "**What to work on**"] + [f"- {s}" for s in self.next_steps]
-        lines += ["", f"_Method detected: {self.method_detected}. Graded by: {self.grader}._"]
+        lines += ["", f"_{self.method_label}: {self.method_detected}. Graded by: {self.grader}._"]
         return "\n".join(lines)

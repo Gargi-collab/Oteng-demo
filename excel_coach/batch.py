@@ -1,15 +1,19 @@
 """Grade a whole class at once from a zip of submissions.
 
-The zip can come from anywhere: a shared drive, an email folder, or an LMS
-export. Each file's student ID is taken from the start of its name, up to the
-first underscore (``asu1234_final.xlsx`` -> ``asu1234``). That matches the
-way most LMS exports name files, and it is how personalized datasets are
-matched back to the right student.
+The zip can come from anywhere: a shared drive, an email folder, or Canvas
+("Download Submissions"). The student is the start of the file name, up to the
+first underscore (``asu1234_final.xlsx`` -> ``asu1234``).
+
+Canvas puts the student's name there, not their ID
+(``doejane_12345_67890_final.xlsx``). When every student has their own data we
+therefore work out whose data a workbook was built on by looking inside it, and
+flag the submission if two students used the same data.
 """
 
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -20,7 +24,8 @@ import pandas as pd
 
 from .grading import SubmissionResult, active_provider, grade_submission
 from .modules import Assignment, from_code
-from .modules.base import parse_code
+from .modules.base import normalize_student_key, parse_code
+from .validation import workbook_texts
 
 MAX_FILES = 500
 MAX_ENTRY_BYTES = 15 * 1024 * 1024
@@ -30,11 +35,31 @@ MAX_ENTRY_BYTES = 15 * 1024 * 1024
 class BatchRow:
     student: str
     result: SubmissionResult
+    data_id: str = ""  # student ID whose dataset the workbook was built on, for personalized assignments
 
 
 def student_from_filename(name: str) -> str:
     stem = PurePosixPath(name).stem
     return stem.split("_")[0].strip() or stem
+
+
+def find_data_owner(code: str, filename: str, data: bytes) -> tuple[str, bool]:
+    """Which student ID was this workbook's dataset made for? Returns (ID, True if the data confirms it)."""
+    first = student_from_filename(filename)
+    texts = workbook_texts(data)
+    printed = [m.group(1) for t in texts if (m := re.search(r"generated for student:\s*(\S+)", t))]
+    stem = PurePosixPath(filename).stem
+    candidates = [first, *printed, *re.split(r"[_\-\s().]+", stem)]
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = normalize_student_key(candidate)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        expected = set(from_code(code, key).fingerprint_values)
+        if expected and len(expected & texts) / len(expected) >= 0.5:
+            return key, True
+    return first, False
 
 
 def read_zip(data: bytes) -> list[tuple[str, bytes]]:
@@ -66,9 +91,13 @@ def grade_zip(code: str, data: bytes, use_ai: bool | None = None, workers: int |
     def work(item: tuple[str, bytes]) -> BatchRow:
         name, content = item
         student = student_from_filename(name)
-        assignment = from_code(code, student) if personalized else shared
-        return BatchRow(student, grade_submission(assignment, name, content, use_ai=use_ai, provider=provider,
-                                                  client=client, model=model))
+        owner, matched = find_data_owner(code, name, content) if personalized else ("", True)
+        assignment = from_code(code, owner) if personalized else shared
+        result = grade_submission(assignment, name, content, use_ai=use_ai, provider=provider,
+                                  client=client, model=model)
+        if result.report and not matched:
+            _flag(result, "could not tell which student's data this workbook was built on")
+        return BatchRow(student, result, owner if matched else "")
 
     rows: list[BatchRow] = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -76,7 +105,18 @@ def grade_zip(code: str, data: bytes, use_ai: bool | None = None, workers: int |
             rows.append(row)
             if progress:
                 progress(i, len(files))
+    if personalized:
+        for row in rows:
+            sharing = sorted({r.student for r in rows if r.data_id and r.data_id == row.data_id} - {row.student})
+            if sharing and row.result.report:
+                _flag(row.result, f"built on the same student data as {', '.join(sharing)}")
     return sorted(rows, key=lambda r: r.student.lower())
+
+
+def _flag(result: SubmissionResult, reason: str) -> None:
+    report = result.report
+    report.needs_review = True
+    report.review_reason = f"{report.review_reason}; {reason}" if report.review_reason else reason
 
 
 def results_frame(rows: list[BatchRow]) -> pd.DataFrame:
@@ -92,11 +132,14 @@ def results_frame(rows: list[BatchRow]) -> pd.DataFrame:
             "Out of": rep.max_total if rep else None,
             "Percent": round(rep.percent, 1) if rep else None,
             "Needs review": ("yes" if rep.needs_review else "") if rep else "yes",
+            "Why": rep.review_reason if rep else "File could not be graded",
             "Method": rep.method_detected if rep else "",
             "Feedback": rep.summary if rep else " ".join(res.validation.errors),
             "Warnings": " ".join(res.validation.warnings + (rep.notes if rep else [])),
             "Graded by": rep.grader if rep else "",
         }
+        if row.data_id:
+            record["Data ID"] = row.data_id
         if rep:
             for c in rep.criteria:
                 record[c.title] = c.points

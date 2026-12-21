@@ -25,10 +25,9 @@ from .report import GradeReport
 DEFAULT_MODEL = "openai/gpt-oss-120b"
 DEFAULT_PREVIEW_CHARS = 12_000
 
-JSON_INSTRUCTIONS = (
-    "\n\nReply with one JSON object only, no other text, matching this JSON schema:\n"
-    + json.dumps(SCHEMA)
-)
+
+class RequestTooLarge(GraderUnavailable):
+    """The submission is longer than this Groq plan accepts in one request."""
 
 
 def is_configured() -> bool:
@@ -39,19 +38,18 @@ def model_name() -> str:
     return os.environ.get("GROQ_MODEL", DEFAULT_MODEL)
 
 
-def grade_with_groq(assignment: Assignment, evidence: WorkbookEvidence, checks: CheckReport,
-                    warnings: list[str] | None = None, client: groq.Groq | None = None,
-                    model: str | None = None) -> GradeReport:
+def ask_groq(system: str, user: str, schema: dict, client: groq.Groq | None = None, model: str | None = None,
+             max_tokens: int = 4096, scores_key: str = "criteria") -> tuple[dict, str]:
+    """Send one grading request and return (parsed JSON, model name). Raises GraderUnavailable on any failure."""
     client = client or groq.Groq(max_retries=4)
-    model = model or model_name()
-    preview_chars = int(os.environ.get("GROQ_MAX_PREVIEW_CHARS", DEFAULT_PREVIEW_CHARS))
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + JSON_INSTRUCTIONS},
-        {"role": "user", "content": build_user_message(assignment, evidence, checks, warnings or [],
-                                                       max_preview_chars=preview_chars)},
+        {"role": "system", "content": system + "\n\nReply with one JSON object only, no other text, matching "
+                                               "this JSON schema:\n" + json.dumps(schema)},
+        {"role": "user", "content": user},
     ]
-    common = {"model": model, "messages": messages, "max_completion_tokens": 4096, "temperature": 0.7}
-    strict = {"type": "json_schema", "json_schema": {"name": "grade_report", "schema": SCHEMA, "strict": True}}
+    common = {"model": model or model_name(), "messages": messages, "max_completion_tokens": max_tokens,
+              "temperature": 0.7}
+    strict = {"type": "json_schema", "json_schema": {"name": "grade_report", "schema": schema, "strict": True}}
 
     try:
         try:
@@ -64,8 +62,11 @@ def grade_with_groq(assignment: Assignment, evidence: WorkbookEvidence, checks: 
     except groq.RateLimitError as exc:
         raise GraderUnavailable("Groq's rate limit was reached (free tier limits are per minute and per day).") from exc
     except groq.NotFoundError as exc:
-        raise GraderUnavailable(f"Groq does not offer the model '{model}'. Set GROQ_MODEL to a current model.") from exc
+        raise GraderUnavailable(f"Groq does not offer the model '{common['model']}'. "
+                                "Set GROQ_MODEL to a current model.") from exc
     except groq.APIStatusError as exc:
+        if exc.status_code == 413:
+            raise RequestTooLarge("The submission is too long for this Groq plan.") from exc
         raise GraderUnavailable(f"Groq returned an error ({exc.status_code}).") from exc
     except groq.APIConnectionError as exc:
         raise GraderUnavailable("Could not reach Groq.") from exc
@@ -73,5 +74,13 @@ def grade_with_groq(assignment: Assignment, evidence: WorkbookEvidence, checks: 
     choice = response.choices[0]
     if choice.finish_reason == "length":
         raise GraderUnavailable("The AI grader's answer was cut off.")
-    data = parse_json_reply(choice.message.content)
-    return to_report(assignment, checks, data, f"Groq ({response.model})")
+    return parse_json_reply(choice.message.content, scores_key), response.model
+
+
+def grade_with_groq(assignment: Assignment, evidence: WorkbookEvidence, checks: CheckReport,
+                    warnings: list[str] | None = None, client: groq.Groq | None = None,
+                    model: str | None = None) -> GradeReport:
+    preview_chars = int(os.environ.get("GROQ_MAX_PREVIEW_CHARS", DEFAULT_PREVIEW_CHARS))
+    user = build_user_message(assignment, evidence, checks, warnings or [], max_preview_chars=preview_chars)
+    data, used = ask_groq(SYSTEM_PROMPT, user, SCHEMA, client=client, model=model)
+    return to_report(assignment, checks, data, f"Groq ({used})")

@@ -7,10 +7,17 @@
 | `Excel-Coach-Guide.pdf` | Step-by-step guide to running and using the app |
 | `test-submissions/` | Seven sample submissions plus `whole-class.zip`, all for assignment code `M2-24680-P` |
 
+The three PDFs were made before the menu was simplified and case grading was added, so their screenshots show the
+older screens.
+
+## Sample case
+
+`test-submissions/sample-case-class.zip` holds three made-up case submissions for the **Grade a case** page.
+
 ## Test submissions
 
-Upload them one at a time on the Student submission tab (use the student ID at the start of the
-file name), or upload `whole-class.zip` on the Grade a class tab.
+Upload them one at a time on the Student view page (use the student ID at the start of the
+file name), or upload `whole-class.zip` on the Grade a class page.
 
 | File | What the student did | Expected |
 |---|---|---|

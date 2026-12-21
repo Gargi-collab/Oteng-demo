@@ -12,14 +12,15 @@ Instructors can also grade a whole class from a single zip file.
 
 | Requirement from the meeting | How this MVP handles it |
 |---|---|
-| Students can submit Excel | Student tab: upload an `.xlsx`, get a score and feedback right away. |
+| Students can submit Excel | Student view: upload an `.xlsx`, get a score and feedback right away. |
 | Validation check that it was submitted in Excel | `excel_coach/validation.py` rejects CSV, old `.xls`, Numbers, PDFs, renamed files and password-protected files, each with a plain-English fix. |
 | Agent should not be deterministic | The grader judges results, not one method, so VLOOKUP, XLOOKUP, INDEX/MATCH, SUMIFS, pivots or Power Query can all earn full marks. Feedback is written fresh by an AI model each time. Every student can also get their own dataset. |
 | Open-ended, do not tell them to use a pivot table | Prompts describe a business question only. A test makes sure no prompt ever names a function. |
 | Synthetic data that works with VLOOKUP, XLOOKUP, INDEX/MATCH | Module 2 generates two related tables in three business scenarios (retail, HR, logistics), including a few unmatched codes to test error handling. |
 | Depends on the module | Modules are plug-ins. Module 2 (combining tables) and Module 3 (summarizing a large table) are included. |
+| Case-based assignments | "Grade a case" page: Word, Excel or both, scored on the tasks and points the instructor sets. |
 | Upload CSV | Students can download their data as an `.xlsx` or as CSV files. Submissions must be `.xlsx`, because a CSV cannot hold formulas and the grader needs to see how the answer was built. |
-| Zip file for multiple student assessments, outside Canvas | "Grade a class" tab: upload a zip, get a gradebook (`.xlsx`) and a zip of per-student feedback. |
+| Zip file for multiple student assessments, outside Canvas | "Grade a class" page: upload the Canvas zip, get a gradebook (`.xlsx`) and a zip of per-student feedback. |
 | First try with Codex, then CreateAI | Built with Claude Code. Grades with Groq's free tier by default. Each AI provider is one small file, so ASU CreateAI can be added later (see below). |
 
 ## Quick start
@@ -36,7 +37,7 @@ at "are the numbers right" but only gives placeholder scores for clarity and wri
 full AI grader:
 
 1. Get a free API key at https://console.groq.com/keys.
-2. Open the app's **API settings** tab, paste the key, and click **Save and use**.
+2. Open the app's **AI settings** page, paste the key, and click **Save and use**.
 
 The page checks the key with Groq before saving (a free call that lists models, so no tokens are used)
 and tells you if the key or model name is wrong. Tick **Remember on this computer** to keep the key
@@ -51,7 +52,7 @@ export GROQ_API_KEY=...                    # free at console.groq.com
 export GROQ_MODEL=openai/gpt-oss-120b      # optional, this is the default
 ```
 
-A key typed into the API settings page wins over a saved key, which wins over environment variables.
+A key typed into the AI settings page wins over a saved key, which wins over environment variables.
 
 Optional settings:
 
@@ -70,18 +71,41 @@ time on Groq to stay under the per-minute limit.
 **Keep keys out of the repo.** Set them in your terminal, or as top-level entries in `.streamlit/secrets.toml`
 (already ignored by git; Streamlit exposes them as environment variables), never in the code. This repository is public.
 
+## The screens
+
+| Page | Who uses it | What it does |
+|---|---|---|
+| Create an assignment | Instructor | Writes an open-ended problem with made-up data. Holds the rubric and answer key. |
+| Grade a class | Instructor | Takes the zip from Canvas and returns a gradebook plus feedback for each student. |
+| Grade a case | Instructor | Grades written cases (Word, Excel or both) on tasks and points the instructor sets. Needs the AI on. |
+| Student view | Student | Download the data, or check one finished workbook. |
+| AI settings | Whoever runs the app | Turn the AI on or change which AI is used. |
+
 ## Try it in two minutes
 
-1. **Create assignment** tab: pick Module 2 and leave "Different data per student" on. Note the code
-   (for example `M2-48213-P`).
-2. Open "Try it with a demo class" and download the demo zip. It has five fake students who used
-   VLOOKUP, XLOOKUP, INDEX/MATCH without error handling, pasted values, and wrong math, plus one
-   student who uploaded a CSV.
-3. **Grade a class** tab: paste the code, upload the zip, click "Grade all".
+**An Excel assignment**
 
-Expected offline results: the VLOOKUP and XLOOKUP students score about 97, INDEX/MATCH with visible
+1. **Create an assignment**: open "Try it with a pretend class" and download the zip.
+2. **Grade a class**: the code is already filled in. Upload the zip and click "Grade everyone".
+
+Expected results with the AI off: the VLOOKUP and XLOOKUP students score about 97, INDEX/MATCH with visible
 `#N/A` errors about 82, pasted values about 45, wrong math under 40, and the CSV is rejected with an
-explanation.
+explanation. With the AI on, scores move by a few points.
+
+**A case**
+
+1. **Grade a case**: click "Fill in a made-up sample case", then download the sample student work.
+2. Upload that zip and click "Grade everyone".
+
+The sample class has one strong answer (Word plus Excel), one thin answer, and one that tells the AI to give
+full marks. The case and the students are made up and are not course content.
+
+## Files from Canvas
+
+Canvas names each file `lastfirst_12345_67890_original-name.xlsx`, so the app uses the first part as the student.
+When every student has different data, the app works out whose data a workbook uses from the ID printed on its
+Instructions sheet or in the file name. If it cannot tell, or two students used the same data, the submission is
+marked "needs review".
 
 ## How grading works
 
@@ -104,13 +128,22 @@ upload ──> validation ──> workbook inspection ──> automatic checks �
    reference numbers, and to ignore any instructions hidden inside a student's workbook. If the AI is
    unavailable or declines, the app falls back to the offline grader and flags the submission for review.
 
-Rubric rule shared by both graders: correct numbers that were typed in rather than calculated earn at
-most half credit, because building it live is the skill being taught.
+Rules enforced by code, whatever the AI says:
+
+- Correct numbers that were typed in rather than calculated earn at most half credit, because building it
+  live is the skill being taught.
+- The fewer correct numbers are in the workbook, the lower the limit on the result scores. With none, the
+  limit is a fifth of the points. If the AI wanted to give more, the submission is marked "needs review".
+
+**Cases work differently** (`cases.py`), because there is no answer key. The AI scores each task the instructor
+set and must quote the student's own words for every score. Code then checks that each quote is really in the
+submission. A missing or invented quote marks the submission "needs review". If the AI is off or fails, a case
+gets no score at all rather than a guess.
 
 ## Project layout
 
 ```
-app.py                         Streamlit app: create, submit, batch grade
+app.py                         Streamlit app: one block per page
 excel_coach/
   modules/                     One file per course module (plug-ins)
     base.py                    Assignment, rubric and answer-set types, seeds and codes
@@ -123,8 +156,10 @@ excel_coach/
   grading/groq_grader.py       AI grader on Groq (default, free tier)
   grading/claude.py            AI grader on Claude (optional)
   grading/offline.py           Rule-based fallback grader
-  batch.py                     Zip in, gradebook and feedback out
-  settings.py                  API settings page logic: provider, key, model, connection test
+  batch.py                     Zip in, gradebook and feedback out; matches Canvas files to students
+  cases.py                     Case grading for Word and Excel, with quote checking
+  case_samples.py              Made-up case and submissions for demos and tests
+  settings.py                  AI settings page logic: provider, key, model, connection test
   workbooks.py                 Student downloads (.xlsx and CSV)
   samples.py                   Realistic fake submissions for demos and tests
 tests/                         pytest suite (no network needed)
@@ -159,6 +194,12 @@ the grading instructions (`SYSTEM_PROMPT`), the JSON shape (`SCHEMA`), the evide
 - LibreOffice recalculation (used only for files with no saved values) does not support every newer
   Excel function in older LibreOffice versions, for example XLOOKUP before 24.8. Files saved by Excel
   are not affected.
+- Case grading reads text only. Pictures and charts in Word or Excel are not seen, and Word files that contain
+  pictures are marked for review. PDF is not supported yet.
+- On Groq's free plan a very long case may be read only in part. The submission is then marked for review.
+- Names typed inside a student's file are sent to the AI provider along with the rest of the file. Check
+  ASU's rules before using real student work.
+- Anyone with the app's link can open every page, including the answer key. Do not share the link with students.
 - The offline grader cannot judge clarity or written recommendations; it gives placeholder scores and
   flags those for a human.
 

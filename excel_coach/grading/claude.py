@@ -20,18 +20,17 @@ def is_configured() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
 
-def grade_with_claude(assignment: Assignment, evidence: WorkbookEvidence, checks: CheckReport,
-                      warnings: list[str] | None = None, client: anthropic.Anthropic | None = None,
-                      model: str | None = None) -> GradeReport:
+def ask_claude(system: str, user: str, schema: dict, client: anthropic.Anthropic | None = None,
+               model: str | None = None, scores_key: str = "criteria") -> tuple[dict, str]:
+    """Send one grading request and return (parsed JSON, model name). Raises GraderUnavailable on any failure."""
     client = client or anthropic.Anthropic()
-    model = model or os.environ.get("CLAUDE_MODEL", DEFAULT_MODEL)
     try:
         response = client.beta.messages.create(
-            model=model,
+            model=model or os.environ.get("CLAUDE_MODEL", DEFAULT_MODEL),
             max_tokens=16000,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": build_user_message(assignment, evidence, checks, warnings or [])}],
-            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}},
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}},
             # If the model declines for policy reasons, let the API retry on its default fallback.
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
@@ -50,7 +49,12 @@ def grade_with_claude(assignment: Assignment, evidence: WorkbookEvidence, checks
     if response.stop_reason == "max_tokens":
         raise GraderUnavailable("The AI grader's answer was cut off.")
     text = next((b.text for b in response.content if b.type == "text"), None)
-    data = parse_json_reply(text)
-    return to_report(assignment, checks, data, f"Claude ({response.model})")
+    return parse_json_reply(text, scores_key), response.model
 
 
+def grade_with_claude(assignment: Assignment, evidence: WorkbookEvidence, checks: CheckReport,
+                      warnings: list[str] | None = None, client: anthropic.Anthropic | None = None,
+                      model: str | None = None) -> GradeReport:
+    user = build_user_message(assignment, evidence, checks, warnings or [])
+    data, used = ask_claude(SYSTEM_PROMPT, user, SCHEMA, client=client, model=model)
+    return to_report(assignment, checks, data, f"Claude ({used})")

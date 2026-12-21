@@ -327,3 +327,147 @@ def test_connection_check_reports_bad_model(clean_settings, monkeypatch):
     assert ok
     ok, msg = s.test_connection(s.AISettings("groq", "k", "no-such-model", "this session"))
     assert not ok and "openai/gpt-oss-20b" in msg
+
+
+# ---------- Canvas file names and the "nothing correct" limit ----------
+
+def _with_instructions(data, student):
+    wb = load_workbook(io.BytesIO(data))
+    wb.create_sheet("Instructions", 0)["A3"] = f"This dataset was generated for student: {student}"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _zip(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in files:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_canvas_names_still_find_each_students_own_data():
+    from excel_coach.batch import find_data_owner
+
+    code = "M2-24680-P"
+    work = lookup_submission(from_code(code, "asu77"), "vlookup")
+    # The ID printed on our Instructions sheet survives any file name.
+    assert find_data_owner(code, "doejane_123_456_hw.xlsx", _with_instructions(work, "asu77")) == ("asu77", True)
+    # So does the ID in the name of the file we handed out.
+    assert find_data_owner(code, "doejane_LATE_123_456_m2-24680-p-asu77.xlsx", work) == ("asu77", True)
+    assert find_data_owner(code, "asu77_hw.xlsx", work) == ("asu77", True)
+    row = grade_zip(code, _zip([("doejane_123_456_m2-24680-p-asu77-1.xlsx", work)]), use_ai=False)[0]
+    assert row.student == "doejane" and row.data_id == "asu77" and row.result.report.percent > 90
+
+
+def test_unknown_or_shared_data_is_flagged_for_a_person():
+    code = "M2-24680-P"
+    work = lookup_submission(from_code(code, "asu77"), "vlookup")
+    lost = grade_zip(code, _zip([("doejane_123_456_hw.xlsx", work)]), use_ai=False)[0]
+    assert lost.result.report.needs_review and "could not tell" in lost.result.report.review_reason
+    pair = grade_zip(code, _zip([("a_1_2_x-asu77.xlsx", work), ("b_1_2_x-asu77.xlsx", work)]), use_ai=False)
+    assert all(r.result.report.needs_review and "same student data" in r.result.report.review_reason for r in pair)
+
+
+def test_generous_model_is_limited_when_nothing_is_correct(m2):
+    ev, checks = _evidence(m2, "wrongmath")
+    generous = {**_payload(m2.rubric), "criteria": [{"key": c.key, "points": c.points, "comment": "great"}
+                                                    for c in m2.rubric]}
+    report = grade_with_groq(m2, ev, checks, client=FakeGroq(json.dumps(generous)))
+    scores = {c.key: c.points for c in report.criteria}
+    assert scores["row_results"] <= 35 * 0.25 and scores["summary"] == 5
+    assert report.needs_review and "disagree" in report.review_reason
+
+
+def test_student_id_is_not_sent_to_the_ai():
+    a = build("M2", 7, "asu77")
+    data = _with_instructions(lookup_submission(a, "vlookup"), "asu77")
+    ev = inspect_workbook(data, {k: list(v.columns) for k, v in a.tables.items()})
+    client = FakeGroq(json.dumps(_payload(a.rubric)))
+    grade_with_groq(a, ev, run_checks(a, ev), client=client)
+    assert "generated for student" in client.calls[0]["messages"][1]["content"]
+    assert "asu77" not in client.calls[0]["messages"][1]["content"]
+
+
+# ---------- case grading (with a stand-in client, no network) ----------
+
+def _case_reply(quotes, points=20, **extra):
+    from excel_coach.cases import STARTER_TASKS
+
+    return json.dumps({"tasks": [{"key": t.key, "quote": q, "points": points, "comment": "ok"}
+                                 for t, q in zip(STARTER_TASKS, quotes)],
+                       "summary": "s", "strengths": [], "next_steps": [], "needs_human_review": False,
+                       "review_reason": "", **extra})
+
+
+def test_case_zip_combines_word_and_excel_per_student():
+    from excel_coach.case_samples import SAMPLE_CASE, sample_case_zip
+    from excel_coach.cases import grade_case_zip
+
+    client = FakeGroq(_case_reply(["", "", "", ""], points=0))
+    rows = grade_case_zip(SAMPLE_CASE, sample_case_zip(), "groq", client)
+    assert [r.student for r in rows] == ["shortshay", "strongsam", "trickytaylor"]
+    assert rows[1].result.report.method_detected == "Word + Excel"
+    sent = client.calls[1]["messages"][1]["content"]
+    assert "fell 18%" in sent and "Drop by cafe" in sent and "strongsam" not in sent
+    assert load_workbook(io.BytesIO(export_results(rows))).sheetnames == ["Grades", "Feedback"]
+
+
+def test_case_quotes_are_checked_against_the_work():
+    from excel_coach.case_samples import SAMPLE_CASE, WEAK, _word
+    from excel_coach.cases import grade_case
+
+    real = "They should do more marketing on social media"
+    client = FakeGroq(_case_reply([real, "a forecast with 95% confidence", "", real], points=99))
+    report = grade_case(SAMPLE_CASE, [("w.docx", _word(WEAK))], "groq", client).report
+    assert all(c.points == 25 for c in report.criteria)  # never above the maximum
+    assert "Based on" in report.criteria[0].comment and "not found" in report.criteria[1].comment
+    assert report.needs_review
+    assert "quote not found for Analytical design" in report.review_reason
+    assert "no quote given for Data strategy" in report.review_reason
+    assert "Problem framing" not in report.review_reason
+
+
+def test_long_case_retries_shorter_and_says_so():
+    import groq
+    import httpx
+    from excel_coach.case_samples import SAMPLE_CASE, _word
+    from excel_coach.cases import grade_case
+
+    fake = FakeGroq(_case_reply(["alpha beta"] * 4))
+    answer = fake.chat.completions.create
+
+    def picky(**kw):
+        if len(kw["messages"][1]["content"]) > 15_000:
+            fake.calls.append(kw)
+            req = httpx.Request("POST", "https://api.groq.com")
+            raise groq.APIStatusError("too large", response=httpx.Response(413, request=req), body=None)
+        return answer(**kw)
+
+    fake.chat.completions.create = picky
+    report = grade_case(SAMPLE_CASE, [("w.docx", _word([("Text", "alpha beta " * 3000)]))], "groq", fake).report
+    assert len(fake.calls) == 2 and report.needs_review and "read only the first" in report.review_reason
+
+
+def test_case_bad_files_and_ai_failures_never_get_a_score():
+    from excel_coach.case_samples import SAMPLE_CASE, WEAK, _word
+    from excel_coach.cases import grade_case
+
+    for name, data in [("a.pdf", b"%PDF"), ("a.docx", b"nope"), ("a.docx", b""), ("a.doc", b"x")]:
+        result = grade_case(SAMPLE_CASE, [(name, data)], "groq", FakeGroq("{}"))
+        assert result.report is None and result.validation.errors
+    result = grade_case(SAMPLE_CASE, [("w.docx", _word(WEAK))], "groq", FakeGroq("{", finish="length"))
+    assert result.report is None and "cut off" in result.validation.errors[0]
+
+
+# ---------- screens ----------
+
+def test_every_page_opens(clean_settings):
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file("../app.py", default_timeout=60).run()
+    assert not app.exception
+    for page in app.sidebar.radio[0].options:
+        app.sidebar.radio[0].set_value(page).run()
+        assert not app.exception, page

@@ -8,6 +8,7 @@ CreateAI later) grades by exactly the same rules.
 from __future__ import annotations
 
 import json
+import re
 
 from ..checks import CheckReport
 from ..inspect_workbook import WorkbookEvidence
@@ -80,7 +81,8 @@ def build_user_message(assignment: Assignment, evidence: WorkbookEvidence, check
     rubric = "\n".join(f"- key={c.key} | {c.title} | max {c.points} pts | {c.description}"
                        for c in assignment.rubric)
     warn = "\n".join(f"- {w}" for w in warnings) or "- none"
-    preview = evidence.preview
+    # The model does not need to know who the student is.
+    preview = re.sub(r"(generated for student: )\S+", r"\1[hidden]", evidence.preview)
     if len(preview) > max_preview_chars:
         preview = preview[:max_preview_chars] + "\n... (workbook dump shortened to fit the model)"
     return f"""<assignment>
@@ -113,8 +115,11 @@ Grade this submission against every rubric criterion, using each criterion's key
 
 
 
-def parse_json_reply(text: str | None) -> dict:
-    """Pull the JSON object out of a model reply, tolerating stray text around it."""
+def parse_json_reply(text: str | None, scores_key: str = "criteria") -> dict:
+    """Pull the JSON object out of a model reply, tolerating stray text around it.
+
+    ``scores_key`` is the list of scores the reply must contain.
+    """
     if not text:
         raise GraderUnavailable("The AI grader returned no answer.")
     start, end = text.find("{"), text.rfind("}")
@@ -124,16 +129,20 @@ def parse_json_reply(text: str | None) -> dict:
         data = json.loads(text[start:end + 1])
     except json.JSONDecodeError as exc:
         raise GraderUnavailable("The AI grader returned malformed JSON.") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("criteria"), list):
+    if not isinstance(data, dict) or not isinstance(data.get(scores_key), list):
         raise GraderUnavailable("The AI grader's JSON was missing the scores.")
     return data
+
+
+APPROACH_SHARE = 0.2  # most credit a result criterion can earn for the approach when no numbers are correct
 
 
 def rule_caps(assignment: Assignment, checks: CheckReport) -> dict[str, float]:
     """Hard limits from the automatic checks that no model can talk its way past.
 
     Correct numbers that were typed in, not calculated, earn at most half credit on the
-    result criteria, and live-work credit is limited to the share that was calculated.
+    result criteria, and live-work credit is limited to the share that was calculated. The fewer
+    correct numbers are in the workbook, the lower the limit: with none, a fifth of the points.
     """
     caps: dict[str, float] = {}
     points = {c.key: c.points for c in assignment.rubric}
@@ -141,8 +150,10 @@ def rule_caps(assignment: Assignment, checks: CheckReport) -> dict[str, float]:
     for a in checks.answers:
         found += a.found
         live += a.found_live
-        if a.key in points and a.found:
-            caps[a.key] = round(points[a.key] * (0.5 + 0.5 * a.live_share), 1)
+        if a.key in points:
+            approach = APPROACH_SHARE + (1 - APPROACH_SHARE) * a.coverage
+            typed = 0.5 + 0.5 * a.live_share if a.found else 1
+            caps[a.key] = round(points[a.key] * approach * typed, 1)
     if "live_work" in points and found:
         caps["live_work"] = round(points["live_work"] * live / found, 1)
     return caps
@@ -153,6 +164,8 @@ def to_report(assignment: Assignment, checks: CheckReport, data: dict, grader: s
     caps = rule_caps(assignment, checks)
     scores = []
     missing = []
+    incomplete = {a.key: a for a in checks.answers if a.coverage < 0.9}
+    disputed = []
     for crit in assignment.rubric:
         item = returned.get(crit.key)
         if item is None:
@@ -164,12 +177,20 @@ def to_report(assignment: Assignment, checks: CheckReport, data: dict, grader: s
         cap = caps.get(crit.key)
         if cap is not None and points > cap + 0.05:
             points = cap
-            comment += (" [Capped automatically: some correct values were typed in rather than calculated, "
-                        "and typed results earn at most half credit.]")
+            if crit.key in incomplete:
+                disputed.append(crit.title)
+                a = incomplete[crit.key]
+                comment += f" [Capped automatically: only {a.found} of {a.expected} expected values were found.]"
+            else:
+                comment += (" [Capped automatically: some correct values were typed in rather than calculated, "
+                            "and typed results earn at most half credit.]")
         scores.append(CriterionScore(crit.key, crit.title, round(points, 1), crit.points, comment))
     review_reason = data.get("review_reason", "")
     if missing:
         review_reason = (review_reason + "; " if review_reason else "") + "AI skipped: " + ", ".join(missing)
+    if disputed:
+        review_reason = ((review_reason + "; " if review_reason else "")
+                         + "AI and automatic checks disagree on: " + ", ".join(disputed))
     return GradeReport(
         criteria=scores,
         summary=data.get("summary", ""),
@@ -178,6 +199,6 @@ def to_report(assignment: Assignment, checks: CheckReport, data: dict, grader: s
         method_detected=data.get("method_detected") or checks.method_summary,
         grader=grader,
         checks=checks,
-        needs_review=bool(data.get("needs_human_review")) or bool(missing),
+        needs_review=bool(data.get("needs_human_review")) or bool(missing or disputed),
         review_reason=review_reason,
     )

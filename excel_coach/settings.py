@@ -2,7 +2,7 @@
 
 Where a setting comes from, highest priority first:
 
-1. What was typed into the app's "API settings" page during this browser session.
+1. What was typed into the app's "AI settings" page during this browser session.
 2. A key saved on this computer from that page (~/.excel_coach/config.json, readable
    only by you). Saving is offered only when the app is opened on the same computer
    it runs on, so a hosted copy never writes anyone's key to disk.

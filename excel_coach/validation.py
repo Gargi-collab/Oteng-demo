@@ -40,6 +40,18 @@ class ValidationResult:
         return not self.errors
 
 
+def workbook_texts(data: bytes) -> set[str]:
+    """Every piece of text in a workbook, or an empty set if it cannot be read."""
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception:  # damaged or not Excel: validation explains why later
+        return set()
+    texts = {value.strip() for ws in wb.worksheets for row in ws.iter_rows(values_only=True)
+             for value in row if isinstance(value, str)}
+    wb.close()
+    return texts
+
+
 def validate_upload(filename: str, data: bytes, assignment: Assignment | None = None) -> ValidationResult:
     result = ValidationResult(filename=filename)
     ext = PurePath(filename).suffix.lower()
