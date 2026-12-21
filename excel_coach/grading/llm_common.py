@@ -8,7 +8,6 @@ CreateAI later) grades by exactly the same rules.
 from __future__ import annotations
 
 import json
-import re
 
 from ..checks import CheckReport
 from ..inspect_workbook import WorkbookEvidence
@@ -81,8 +80,7 @@ def build_user_message(assignment: Assignment, evidence: WorkbookEvidence, check
     rubric = "\n".join(f"- key={c.key} | {c.title} | max {c.points} pts | {c.description}"
                        for c in assignment.rubric)
     warn = "\n".join(f"- {w}" for w in warnings) or "- none"
-    # The model does not need to know who the student is.
-    preview = re.sub(r"(generated for student: )\S+", r"\1[hidden]", evidence.preview)
+    preview = evidence.preview
     if len(preview) > max_preview_chars:
         preview = preview[:max_preview_chars] + "\n... (workbook dump shortened to fit the model)"
     return f"""<assignment>

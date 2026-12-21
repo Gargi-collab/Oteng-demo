@@ -150,8 +150,8 @@ def _round(value: float, decimals: int = 2) -> float:
     return float(round(value + 0.0, decimals))
 
 
-def generate(seed: int, student_key: str | None = None, scenario: str | None = None) -> Assignment:
-    rng = rng_for(seed, student_key)
+def generate(seed: int, scenario: str | None = None) -> Assignment:
+    rng = rng_for(seed)
     sc = SCENARIOS[scenario] if scenario else SCENARIOS[rng.choice(sorted(SCENARIOS))]
     company = rng.choice(sc.companies)
 
@@ -253,7 +253,6 @@ Submit your finished workbook as an **.xlsx** file.
         module_id=MODULE_ID,
         module_title=MODULE_TITLE,
         seed=seed,
-        student_key=student_key,
         scenario=sc.key,
         title=f"{company}: {sc.result_label}",
         prompt_markdown=prompt,

@@ -31,8 +31,8 @@ PRODUCTS = {
 }
 
 
-def generate(seed: int, student_key: str | None = None, scenario: str | None = None) -> Assignment:
-    rng = rng_for(seed, student_key)
+def generate(seed: int, scenario: str | None = None) -> Assignment:
+    rng = rng_for(seed)
     company = rng.choice(COMPANIES)
     regions = rng.sample(REGIONS, 4)
     reps = rng.sample([f"{f} {l}" for f in FIRST for l in LAST], 10)
@@ -119,7 +119,6 @@ Submit your finished workbook as an **.xlsx** file.
         module_id=MODULE_ID,
         module_title=MODULE_TITLE,
         seed=seed,
-        student_key=student_key,
         scenario="sales",
         title=f"{company}: half-year sales review",
         prompt_markdown=prompt,

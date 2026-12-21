@@ -28,10 +28,10 @@ def test_same_seed_same_assignment():
         assert a.tables[name].equals(b.tables[name])
 
 
-def test_each_student_gets_different_data():
-    a, b = build("M2", 4242, "asu1"), build("M2", 4242, "asu2")
-    assert a.fingerprint_values != b.fingerprint_values
-    assert from_code("M2-4242-P", "ASU1").fingerprint_values == a.fingerprint_values  # IDs are case-insensitive
+def test_whole_class_shares_one_assignment():
+    a, b = from_code("M2-4242"), from_code("m2-4242")
+    assert a.prompt_markdown == b.prompt_markdown and a.fingerprint_values == b.fingerprint_values
+    assert build("M2", 4243).fingerprint_values != a.fingerprint_values
 
 
 @pytest.mark.parametrize("module", ["M2", "M3"])
@@ -48,11 +48,11 @@ def test_lookup_module_always_has_unmatched_rows():
 
 
 def test_codes_round_trip_and_reject_garbage():
-    assert parse_code("m2-123-p") == ("M2", 123, True)
+    assert parse_code("m2-123") == ("M2", 123)
     with pytest.raises(ValueError):
         parse_code("hello")
     with pytest.raises(ValueError):
-        from_code("M2-123-P")  # personalized without a student
+        parse_code("M2-123-P")  # one assignment per class, no per-student codes
 
 
 def test_downloads_open_cleanly():
@@ -77,9 +77,9 @@ def test_bad_uploads_are_rejected_with_a_reason(name, data, needle):
     assert not result.ok and needle in result.errors[0]
 
 
-def test_wrong_students_data_is_warned():
-    mine, theirs = build("M2", 7, "asu1"), build("M2", 7, "asu2")
-    result = validate_upload("w.xlsx", lookup_submission(theirs, "vlookup"), mine)
+def test_work_for_another_assignment_is_warned():
+    mine, other = build("M2", 7), build("M2", 8)
+    result = validate_upload("w.xlsx", lookup_submission(other, "vlookup"), mine)
     assert result.ok and any("does not seem to contain" in w for w in result.warnings)
 
 
@@ -134,15 +134,15 @@ def test_student_id_comes_from_filename():
     assert student_from_filename("solo.xlsx") == "solo"
 
 
-def test_batch_grades_personalized_class():
-    code = "M2-24680-P"
-    data = demo_class_zip(None, lambda s: from_code(code, s))
+def test_batch_grades_a_class():
+    code = "M2-24680"
+    data = demo_class_zip(from_code(code))
     rows = grade_zip(code, data, use_ai=False, workers=2)
     by_student = {r.student: r.result for r in rows}
     assert len(rows) == 6
     assert by_student["asu1006"].report is None  # the CSV
     assert by_student["asu1001"].report.percent > 90
-    assert not by_student["asu1001"].validation.warnings  # matched to the right personal dataset
+    assert not by_student["asu1001"].validation.warnings
     assert load_workbook(io.BytesIO(export_results(rows))).sheetnames == ["Grades", "Feedback"]
     assert len(zipfile.ZipFile(io.BytesIO(export_feedback(rows))).namelist()) == 6
 
@@ -331,43 +331,15 @@ def test_connection_check_reports_bad_model(clean_settings, monkeypatch):
 
 # ---------- Canvas file names and the "nothing correct" limit ----------
 
-def _with_instructions(data, student):
-    wb = load_workbook(io.BytesIO(data))
-    wb.create_sheet("Instructions", 0)["A3"] = f"This dataset was generated for student: {student}"
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-def _zip(files):
+def test_canvas_file_names():
+    a = from_code("M2-24680")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        for name, data in files:
-            zf.writestr(name, data)
-    return buf.getvalue()
-
-
-def test_canvas_names_still_find_each_students_own_data():
-    from excel_coach.batch import find_data_owner
-
-    code = "M2-24680-P"
-    work = lookup_submission(from_code(code, "asu77"), "vlookup")
-    # The ID printed on our Instructions sheet survives any file name.
-    assert find_data_owner(code, "doejane_123_456_hw.xlsx", _with_instructions(work, "asu77")) == ("asu77", True)
-    # So does the ID in the name of the file we handed out.
-    assert find_data_owner(code, "doejane_LATE_123_456_m2-24680-p-asu77.xlsx", work) == ("asu77", True)
-    assert find_data_owner(code, "asu77_hw.xlsx", work) == ("asu77", True)
-    row = grade_zip(code, _zip([("doejane_123_456_m2-24680-p-asu77-1.xlsx", work)]), use_ai=False)[0]
-    assert row.student == "doejane" and row.data_id == "asu77" and row.result.report.percent > 90
-
-
-def test_unknown_or_shared_data_is_flagged_for_a_person():
-    code = "M2-24680-P"
-    work = lookup_submission(from_code(code, "asu77"), "vlookup")
-    lost = grade_zip(code, _zip([("doejane_123_456_hw.xlsx", work)]), use_ai=False)[0]
-    assert lost.result.report.needs_review and "could not tell" in lost.result.report.review_reason
-    pair = grade_zip(code, _zip([("a_1_2_x-asu77.xlsx", work), ("b_1_2_x-asu77.xlsx", work)]), use_ai=False)
-    assert all(r.result.report.needs_review and "same student data" in r.result.report.review_reason for r in pair)
+        zf.writestr("doejane_123_456_hw.xlsx", lookup_submission(a, "vlookup"))
+        zf.writestr("roejohn_LATE_124_457_final-1.xlsx", lookup_submission(a, "xlookup"))
+    rows = grade_zip("M2-24680", buf.getvalue(), use_ai=False)
+    assert [r.student for r in rows] == ["doejane", "roejohn"]
+    assert all(r.result.report.percent > 90 for r in rows)
 
 
 def test_generous_model_is_limited_when_nothing_is_correct(m2):
@@ -380,33 +352,23 @@ def test_generous_model_is_limited_when_nothing_is_correct(m2):
     assert report.needs_review and "disagree" in report.review_reason
 
 
-def test_student_id_is_not_sent_to_the_ai():
-    a = build("M2", 7, "asu77")
-    data = _with_instructions(lookup_submission(a, "vlookup"), "asu77")
-    ev = inspect_workbook(data, {k: list(v.columns) for k, v in a.tables.items()})
-    client = FakeGroq(json.dumps(_payload(a.rubric)))
-    grade_with_groq(a, ev, run_checks(a, ev), client=client)
-    assert "generated for student" in client.calls[0]["messages"][1]["content"]
-    assert "asu77" not in client.calls[0]["messages"][1]["content"]
-
-
 # ---------- case grading (with a stand-in client, no network) ----------
 
 def _case_reply(quotes, points=20, **extra):
-    from excel_coach.cases import STARTER_TASKS
+    from excel_coach.cases import FRAMEWORK_TASKS
 
     return json.dumps({"tasks": [{"key": t.key, "quote": q, "points": points, "comment": "ok"}
-                                 for t, q in zip(STARTER_TASKS, quotes)],
+                                 for t, q in zip(FRAMEWORK_TASKS, quotes)],
                        "summary": "s", "strengths": [], "next_steps": [], "needs_human_review": False,
                        "review_reason": "", **extra})
 
 
 def test_case_zip_combines_word_and_excel_per_student():
     from excel_coach.case_samples import SAMPLE_CASE, sample_case_zip
-    from excel_coach.cases import grade_case_zip
+    from excel_coach.cases import grade_everyone
 
     client = FakeGroq(_case_reply(["", "", "", ""], points=0))
-    rows = grade_case_zip(SAMPLE_CASE, sample_case_zip(), "groq", client)
+    rows = grade_everyone(SAMPLE_CASE, [("class.zip", sample_case_zip())], "groq", client)
     assert [r.student for r in rows] == ["shortshay", "strongsam", "trickytaylor"]
     assert rows[1].result.report.method_detected == "Word + Excel"
     sent = client.calls[1]["messages"][1]["content"]
@@ -459,6 +421,47 @@ def test_case_bad_files_and_ai_failures_never_get_a_score():
         assert result.report is None and result.validation.errors
     result = grade_case(SAMPLE_CASE, [("w.docx", _word(WEAK))], "groq", FakeGroq("{", finish="length"))
     assert result.report is None and "cut off" in result.validation.errors[0]
+
+
+def test_no_rubric_needed_the_ai_suggests_one_list():
+    from excel_coach.cases import Case, suggest_tasks
+
+    reply = {"tasks": [{"title": "Clear problem", "points": 10, "looks_for": "a"},
+                       {"title": "Sound analysis", "points": 10, "looks_for": "b"},
+                       {"title": "Clear problem", "points": 10, "looks_for": "repeat"},
+                       {"title": "Useful advice", "points": 10, "looks_for": "c"}]}
+    client = FakeGroq(json.dumps(reply))
+    tasks = suggest_tasks(Case("", "Why did sales fall?", []), "groq", client)
+    assert [t.title for t in tasks] == ["Clear problem", "Sound analysis", "Useful advice"]
+    assert sum(t.points for t in tasks) == 100
+    assert "Why did sales fall?" in client.calls[0]["messages"][1]["content"]
+
+
+def test_grading_any_assignment_uses_facts_and_no_answer_key(m2):
+    from excel_coach.case_samples import SAMPLE_CASE
+    from excel_coach.cases import grade_everyone
+
+    client = FakeGroq(_case_reply(["", "", "", ""], points=0))
+    rows = grade_everyone(SAMPLE_CASE, [("a_1_2_x.xlsx", lookup_submission(m2, "indexmatch"))], "groq", client)
+    system, user = (m["content"] for m in client.calls[0]["messages"])
+    assert "There is no answer key" in system and "different method" in system
+    assert "Excel functions used" in user and "show an Excel error" in user and "reference_notes" not in user
+    assert rows[0].student == "a"
+
+
+def test_assignment_can_come_from_files():
+    from excel_coach.case_samples import _word
+    from excel_coach.cases import assignment_text
+
+    text, errors = assignment_text("Typed part", [("q.docx", _word([("Text", "Question from Word")])), ("x.docx", b"no")])
+    assert "Typed part" in text and "Question from Word" in text and len(errors) == 1
+
+
+def test_broken_zip_is_explained():
+    from excel_coach.batch import read_uploads
+
+    with pytest.raises(ValueError, match="could not be opened"):
+        read_uploads([("class.zip", b"nope")])
 
 
 # ---------- screens ----------

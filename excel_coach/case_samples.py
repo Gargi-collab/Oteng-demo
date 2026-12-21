@@ -1,4 +1,4 @@
-"""A made-up case and three made-up submissions, for demos and tests.
+"""A made-up assignment and three made-up submissions, for demos and tests.
 
 This is not course content. Replace it with a real case before using the tool for grading.
 """
@@ -11,7 +11,7 @@ import zipfile
 import docx
 from openpyxl import Workbook
 
-from .cases import STARTER_TASKS, Case
+from .cases import FRAMEWORK_TASKS, Case
 
 SAMPLE_CASE = Case(
     title="Sample case: Cactus Cup Coffee (made up)",
@@ -21,7 +21,7 @@ SAMPLE_CASE = Case(
         "going on and recommend what she should do. Submit a short Word report. You may attach an Excel "
         "workbook that supports it."
     ),
-    tasks=STARTER_TASKS,
+    tasks=FRAMEWORK_TASKS,
 )
 
 STRONG = [

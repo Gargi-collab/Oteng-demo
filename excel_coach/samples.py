@@ -214,15 +214,13 @@ def summary_submission(a: Assignment, style: str = "sumifs") -> bytes:
     return _save_with_cache(wb, cached)
 
 
-def demo_class_zip(a: Assignment, personalized_builder=None) -> bytes:
+def demo_class_zip(a: Assignment) -> bytes:
     """A zip that looks like a class export: five workbooks and one wrong file type."""
     styles = {"asu1001": "vlookup", "asu1002": "xlookup", "asu1003": "indexmatch",
               "asu1004": "pasted", "asu1005": "wrongmath"}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for student, style in styles.items():
-            assignment = personalized_builder(student) if personalized_builder else a
-            zf.writestr(f"submissions/{student}_{style}.xlsx", lookup_submission(assignment, style))
-        csv_source = personalized_builder("asu1006") if personalized_builder else a
-        zf.writestr("submissions/asu1006_homework.csv", next(iter(csv_source.tables.values())).to_csv(index=False))
+            zf.writestr(f"submissions/{student}_{style}.xlsx", lookup_submission(a, style))
+        zf.writestr("submissions/asu1006_homework.csv", next(iter(a.tables.values())).to_csv(index=False))
     return buf.getvalue()

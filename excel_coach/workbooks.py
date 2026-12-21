@@ -33,8 +33,6 @@ def starter_workbook(assignment: Assignment) -> bytes:
     info["A1"] = assignment.title
     info["A1"].font = Font(bold=True, size=14)
     info["A2"] = f"Assignment code: {assignment.code}"
-    if assignment.student_key:
-        info["A3"] = f"This dataset was generated for student: {assignment.student_key}"
     row = 5
     for line in _plain(assignment.prompt_markdown):
         info.cell(row=row, column=1, value=line).alignment = Alignment(wrap_text=True, vertical="top")
@@ -73,7 +71,4 @@ def csv_bundle(assignment: Assignment) -> bytes:
 
 
 def file_stub(assignment: Assignment) -> str:
-    stub = assignment.code.lower()
-    if assignment.student_key:
-        stub += f"-{assignment.student_key}"
-    return stub
+    return assignment.code.lower()

@@ -11,11 +11,12 @@ import pandas as pd
 import streamlit as st
 
 from excel_coach import settings as ai_settings
-from excel_coach.batch import export_feedback, export_results, grade_zip, results_frame
+from excel_coach.batch import export_feedback, export_results, grade_files, read_uploads, results_frame
 from excel_coach.case_samples import SAMPLE_CASE, sample_case_zip
-from excel_coach.cases import STARTER_TASKS, Case, CaseTask, grade_case_zip
-from excel_coach.grading import grade_submission
-from excel_coach.modules import MODULES, build, from_code, new_seed
+from excel_coach.cases import (
+    FRAMEWORK_TASKS, Case, CaseTask, assignment_text, grade_everyone, suggest_tasks)
+from excel_coach.grading.llm_common import GraderUnavailable
+from excel_coach.modules import MODULES, build, new_seed
 from excel_coach.modules.base import parse_code
 from excel_coach.samples import demo_class_zip
 from excel_coach.workbooks import csv_bundle, file_stub, starter_workbook
@@ -23,11 +24,11 @@ from excel_coach.workbooks import csv_bundle, file_stub, starter_workbook
 st.set_page_config(page_title="Excel Coach", layout="wide")
 state = st.session_state
 
-CREATE, GRADE, CASE, STUDENT, SETTINGS = (
-    "Create an assignment", "Grade a class", "Grade a case", "Student view", "AI settings")
+ANY, CREATE, GRADE, SETTINGS = (
+    "Grade any assignment", "Create a practice assignment", "Grade a practice assignment", "AI settings")
 
 # Streamlit forgets what was typed on a page once you leave it. Re-saving these keeps them.
-for key in ("batch-code", "student-code", "student-id", "case-title", "case-text", "case-framework"):
+for key in ("batch-code", "any-text"):
     if key in state:
         state[key] = state[key]
 
@@ -53,7 +54,7 @@ def grading_kwargs() -> dict:
 # ---------- menu ----------
 with st.sidebar:
     st.title("Excel Coach")
-    page = st.radio("Menu", [CREATE, GRADE, CASE, STUDENT, SETTINGS], key="page", label_visibility="collapsed")
+    page = st.radio("Menu", [ANY, CREATE, GRADE, SETTINGS], key="page", label_visibility="collapsed")
     st.divider()
     if ai_ready:
         st.success("AI grader is on")
@@ -79,11 +80,13 @@ def show_assignment(assignment, key_prefix: str) -> None:
             st.dataframe(df, width="stretch", hide_index=True)
 
 
-def show_results(rows, key_prefix: str) -> None:
+def show_results(rows, key_prefix: str, note: str = "") -> None:
     """The result screen for a whole class: three numbers, one short table, two downloads."""
     df = results_frame(rows)
     graded = df[df["Status"] == "Graded"]
     st.subheader("Results")
+    if note:
+        st.caption(note)
     m1, m2, m3 = st.columns(3)
     m1.metric("Graded", f"{len(graded)} of {len(df)}")
     m2.metric("Average", f"{graded['Percent'].mean():.0f}%" if len(graded) else "n/a")
@@ -94,7 +97,7 @@ def show_results(rows, key_prefix: str) -> None:
                        key=f"{key_prefix}-gradebook", width="stretch")
     d2.download_button("Download feedback for every student (.zip)", export_feedback(rows), "feedback.zip",
                        mime="application/zip", key=f"{key_prefix}-feedback", width="stretch")
-    st.caption("Open a student to read their feedback.")
+    st.caption("These are suggested grades. Open a student to read the feedback before you use them.")
     for row in rows:
         report, check = row.result.report, row.result.validation
         label = f"{row.student}: {report.total:g}/{report.max_total}" if report else f"{row.student}: not graded"
@@ -107,156 +110,148 @@ def show_results(rows, key_prefix: str) -> None:
                 st.caption(note)
 
 
-CANVAS_HELP = "In Canvas, open the assignment and choose **Download Submissions**. Upload that zip here as it is."
+CANVAS_HELP = "In Canvas, open the assignment and choose **Download Submissions**. Drop that zip here as it is."
+
+
+def as_files(uploads) -> list[tuple[str, bytes]]:
+    return [(u.name, u.getvalue()) for u in uploads or []]
+
+
+# ---------- grade any assignment ----------
+def task_table(tasks: list[CaseTask]) -> pd.DataFrame:
+    return pd.DataFrame({"What to look at": pd.Series([t.title for t in tasks], dtype="object"),
+                         "Points": pd.Series([t.points for t in tasks], dtype="Int64"),
+                         "What earns credit": pd.Series([t.looks_for for t in tasks], dtype="object")})
+
+
+def set_tasks(tasks: list[CaseTask]) -> None:
+    state.tasks = task_table(tasks)
+    state.tasks_version = state.get("tasks_version", 0) + 1  # a new key makes the table redraw
+
+
+if page == ANY:
+    st.header("Grade any assignment")
+    st.write("No answer key needed. The AI judges each student's own approach, so different methods and different "
+             "answers can all earn full marks.")
+    if not ai_ready:
+        st.warning("This page needs the AI. Turn it on in **AI settings**.")
+    if "tasks" not in state:
+        set_tasks([])
+    if new_visit and "tasks_now" in state:
+        state.tasks = state.tasks_now
+
+    st.subheader("1. The assignment")
+    st.text_area("Paste the question students were given", key="any-text", height=140)
+    question_files = st.file_uploader("Or upload it (Word or Excel). Add the data file too, if students got one.",
+                                      type=["docx", "xlsx"], accept_multiple_files=True, key="any-question")
+    with st.expander("Just trying it out? Use a made-up example"):
+        e1, e2 = st.columns(2)
+        e1.button("Fill in the example question", width="stretch",
+                  on_click=lambda: state.update({"any-text": SAMPLE_CASE.instructions}))
+        e2.download_button("Download example student work (.zip)", sample_case_zip(), "example-class.zip",
+                           mime="application/zip", width="stretch")
+
+    st.subheader("2. Student work")
+    st.write(CANVAS_HELP)
+    work_files = st.file_uploader("Canvas zip, or single Word and Excel files", type=["zip", "docx", "xlsx", "xlsm"],
+                                  accept_multiple_files=True, key="any-work")
+
+    st.subheader("3. What to look at (optional)")
+    st.write("Leave this empty and the AI works it out from the assignment. It uses the same list for every student.")
+    question, question_errors = assignment_text(state.get("any-text", ""), as_files(question_files))
+    for problem in question_errors:
+        st.error(problem)
+    b1, b2, b3 = st.columns(3)
+    suggest = b1.button("Let the AI suggest a list", width="stretch", disabled=not (ai_ready and question))
+    b2.button("Use the course framework", width="stretch", on_click=set_tasks, args=(FRAMEWORK_TASKS,),
+              help="Problem framing, analytical design, data strategy, insight synthesis.")
+    b3.button("Clear", width="stretch", on_click=set_tasks, args=([],))
+    edited = st.data_editor(state.tasks, num_rows="dynamic", width="stretch", hide_index=True,
+                            key=f"tasks-{state.tasks_version}",
+                            column_config={"Points": st.column_config.NumberColumn(min_value=1, max_value=100, step=1)})
+    state.tasks_now = edited
+    rows = [row for row in edited.to_dict("records")
+            if pd.notna(row["What to look at"]) and str(row["What to look at"]).strip()]
+    tasks = [CaseTask(str(row["What to look at"]).strip(), int(row["Points"]) if pd.notna(row["Points"]) else 0,
+                      str(row["What earns credit"]) if pd.notna(row["What earns credit"]) else "") for row in rows]
+    case = Case("", question, tasks)
+
+    if suggest:
+        try:
+            with st.spinner("Reading the assignment..."):
+                set_tasks(suggest_tasks(case, ai.provider, ai_settings.make_client(ai), ai.model))
+            st.rerun()
+        except GraderUnavailable as exc:
+            st.error(str(exc))
+
+    problems = case.problems()
+    if work_files and problems:
+        st.warning(" ".join(problems))
+    if st.button("Grade everyone", type="primary", disabled=not (work_files and ai_ready) or bool(problems)):
+        client = ai_settings.make_client(ai)
+        bar = st.progress(0.0, text="Reading the assignment...")
+        try:
+            if not case.tasks:
+                case.tasks = suggest_tasks(case, ai.provider, client, ai.model)
+                set_tasks(case.tasks)
+            state.any_rows = grade_everyone(case, as_files(work_files), ai.provider, client, ai.model,
+                                            lambda i, n: bar.progress(i / n, text=f"Graded {i} of {n}"))
+            state.any_graded_on = ", ".join(f"{t.title} ({t.points})" for t in case.tasks)
+            st.rerun()  # so the table above shows the list that was used
+        except (GraderUnavailable, ValueError, OSError) as exc:
+            bar.empty()
+            st.error(str(exc))
+    if state.get("any_rows"):
+        show_results(state.any_rows, "any", f"Every student was graded on: {state.any_graded_on}.")
 
 
 # ---------- create ----------
-if page == CREATE:
-    st.header("Create an assignment")
-    st.write("The app writes an open-ended business problem and makes the data for it.")
+elif page == CREATE:
+    st.header("Create a practice assignment")
+    st.write("Need a new question? The app writes an open-ended business problem and makes the data for it.")
     if "seed" not in state:
         state.seed = new_seed()
     col1, col2 = st.columns([3, 1], vertical_alignment="bottom")
     module_id = col1.selectbox("Course module", list(MODULES), format_func=lambda m: MODULES[m][0])
     if col2.button("New version", width="stretch", help="Makes a new problem with new data."):
         state.seed = new_seed()
-    personalized = st.toggle("Give every student different data", value=False,
-                             help="Off: post one workbook on Canvas for everyone. On: each student opens Student view "
-                                  "and enters the code and their ID to download their own data.")
     assignment = build(module_id, state.seed)
-    code = assignment.code + ("-P" if personalized else "")
+    code = assignment.code
     if state.get("created_code") != code:  # fill in the code on the other pages, once per new assignment
-        state.created_code = state["batch-code"] = state["student-code"] = code
+        state.created_code = state["batch-code"] = code
     st.info(f"Assignment code: **{code}**. Keep it. You need it to grade.")
-    if personalized:
-        st.caption("Below is one example version. Each student's numbers will differ.")
+    st.write("Post this one question and workbook on Canvas. Everyone in the class gets the same.")
     show_assignment(assignment, "create")
 
     with st.expander("Rubric and answer key (instructor only)"):
         st.table(pd.DataFrame([{"Criterion": c.title, "Points": c.points, "What earns credit": c.description}
                                for c in assignment.rubric]))
-        st.markdown(f"**Answer key{' (example version)' if personalized else ''}:** {assignment.reference_notes}")
+        st.markdown(f"**Answer key:** {assignment.reference_notes}")
     if module_id == "M2":
         with st.expander("Try it with a pretend class"):
-            st.write("Six made-up students. Download this, then upload it on the **Grade a class** page.")
-            builder = (lambda s: from_code(code, s)) if personalized else None
-            st.download_button("Download pretend class (.zip)", demo_class_zip(assignment, builder),
+            st.write("Six made-up students. Download this, then upload it on the **Grade a practice assignment** page.")
+            st.download_button("Download pretend class (.zip)", demo_class_zip(assignment),
                                f"demo-class-{code.lower()}.zip", mime="application/zip", key="demo-zip")
 
 
-# ---------- grade a class ----------
+# ---------- grade a practice assignment ----------
 elif page == GRADE:
-    st.header("Grade a class")
-    st.write(CANVAS_HELP)
+    st.header("Grade a practice assignment")
+    st.write(f"Only for assignments made by this app. For anything else, use **{ANY}**.")
     batch_code = st.text_input("1. Assignment code", key="batch-code", placeholder="M2-48213")
-    zip_up = st.file_uploader("2. Zip of student workbooks", type=["zip"], key="batch-zip")
-    if st.button("3. Grade everyone", type="primary", disabled=not (batch_code and zip_up)):
+    ups = st.file_uploader("2. Student work", type=["zip", "xlsx", "xlsm", "csv"], accept_multiple_files=True,
+                           key="batch-files", help="The zip from Canvas, or single workbooks.")
+    if st.button("3. Grade everyone", type="primary", disabled=not (batch_code and ups)):
         try:
             parse_code(batch_code)
             bar = st.progress(0.0, text="Grading...")
-            state.batch_rows = grade_zip(batch_code, zip_up.getvalue(), **grading_kwargs(),
-                                         progress=lambda i, n: bar.progress(i / n, text=f"Graded {i} of {n}"))
+            state.batch_rows = grade_files(batch_code, read_uploads(as_files(ups)), **grading_kwargs(),
+                                           progress=lambda i, n: bar.progress(i / n, text=f"Graded {i} of {n}"))
             bar.empty()
         except (ValueError, OSError) as exc:
             st.error(str(exc))
     if state.get("batch_rows"):
         show_results(state.batch_rows, "batch")
-
-
-# ---------- grade a case ----------
-elif page == CASE:
-    st.header("Grade a case")
-    st.write("For written cases in Word, Excel, or both. You set the tasks and points, and the AI grades against them.")
-
-    def fill_sample() -> None:
-        state["case-title"], state["case-text"] = SAMPLE_CASE.title, SAMPLE_CASE.instructions
-        state["case-framework"] = SAMPLE_CASE.framework
-
-    if "case_tasks" not in state:
-        state.case_tasks = pd.DataFrame([{"Task": t.title, "Points": t.points, "What earns credit": t.looks_for}
-                                         for t in STARTER_TASKS])
-    if new_visit and "case_tasks_now" in state:
-        state.case_tasks = state.case_tasks_now
-
-    st.subheader("1. The case")
-    b1, b2 = st.columns(2)
-    b1.button("Fill in a made-up sample case", on_click=fill_sample, width="stretch")
-    b2.download_button("Download sample student work (.zip)", sample_case_zip(), "sample-case-class.zip",
-                       mime="application/zip", width="stretch")
-    st.text_input("Case name", key="case-title", placeholder="Case 1")
-    st.text_area("Instructions students were given", key="case-text", height=160)
-    with st.expander("Course framework (optional)"):
-        st.text_area("Paste the parts of the framework the AI should follow", key="case-framework", height=160)
-
-    st.subheader("2. Tasks and points")
-    st.caption("Starter wording. Click any cell to change it so it matches your rubric.")
-    edited = st.data_editor(state.case_tasks, num_rows="dynamic", width="stretch", hide_index=True, key="case-editor",
-                            column_config={"Points": st.column_config.NumberColumn(min_value=1, max_value=100, step=1)})
-    state.case_tasks_now = edited
-    tasks = [CaseTask(str(r["Task"]).strip(), int(r["Points"]),
-                      "" if pd.isna(r["What earns credit"]) else str(r["What earns credit"]))
-             for _, r in edited.iterrows()
-             if pd.notna(r["Task"]) and str(r["Task"]).strip() and pd.notna(r["Points"])]
-    case = Case(state.get("case-title", ""), state.get("case-text", ""), tasks, state.get("case-framework", ""))
-
-    st.subheader("3. Student work")
-    st.write(CANVAS_HELP)
-    case_zip = st.file_uploader("Zip of Word and Excel files", type=["zip"], key="case-zip")
-    if not ai_ready:
-        st.info("Cases need the AI grader, because there is no answer key to check against. "
-                "Turn it on in **AI settings**.")
-    problems = case.problems()
-    if case_zip and problems:
-        st.warning(" ".join(problems))
-    if st.button("Grade everyone", type="primary", disabled=not (case_zip and ai_ready) or bool(problems)):
-        try:
-            bar = st.progress(0.0, text="Grading...")
-            state.case_rows = grade_case_zip(case, case_zip.getvalue(), ai.provider, ai_settings.make_client(ai),
-                                             ai.model, lambda i, n: bar.progress(i / n, text=f"Graded {i} of {n}"))
-            bar.empty()
-        except (ValueError, OSError) as exc:
-            st.error(str(exc))
-    if state.get("case_rows"):
-        show_results(state.case_rows, "case")
-
-
-# ---------- student view ----------
-elif page == STUDENT:
-    st.header("Student view")
-    st.write("Get the data for an assignment, or check one finished workbook.")
-    c1, c2 = st.columns(2)
-    code_in = c1.text_input("Assignment code", key="student-code", placeholder="M2-48213")
-    student_in = c2.text_input("Student ID", key="student-id", placeholder="asu1234",
-                               help="Only needed when the code ends in -P.")
-    student_assignment = None
-    if code_in:
-        try:
-            _, _, needs_id = parse_code(code_in)
-            if needs_id and not student_in:
-                st.info("This assignment gives every student their own data. Enter your student ID.")
-            else:
-                student_assignment = from_code(code_in, student_in or None)
-        except ValueError as exc:
-            st.error(str(exc))
-
-    if student_assignment:
-        with st.expander("Your assignment and data", expanded=True):
-            show_assignment(student_assignment, "student")
-        upload = st.file_uploader("Upload your finished workbook", type=None,
-                                  help="Excel workbook (.xlsx). Other formats will be explained and rejected.")
-        if upload is not None and st.button("Check my work", type="primary"):
-            with st.spinner("Reading your workbook..."):
-                result = grade_submission(student_assignment, upload.name, upload.getvalue(), **grading_kwargs())
-            if not result.validation.ok:
-                st.error("Your file could not be graded yet:")
-                for err in result.validation.errors:
-                    st.markdown(f"- {err}")
-            else:
-                for warn in result.validation.warnings:
-                    st.warning(warn)
-                for note in result.report.notes:
-                    st.caption(note)
-                st.markdown(result.report.to_markdown())
 
 
 # ---------- AI settings ----------

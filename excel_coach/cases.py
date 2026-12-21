@@ -1,10 +1,10 @@
-"""Case-based assignments: open-ended work written in Word, Excel, or both.
+"""Grade any assignment: open-ended work in Word, Excel, or both, with no answer key.
 
-A case has no single right answer, so there are no reference numbers to check
-against. The instructor supplies the case, the course framework and the tasks
-with their points, and the AI grader judges each task against them.
+The instructor supplies the assignment. What to look at (the tasks) can come from
+the instructor, or the AI can work it out from the assignment once, and the same
+list is then used for every student so the class is judged alike.
 
-Two things keep the AI honest:
+There is no reference answer to compare with, so two things keep the AI honest:
 
 1. For every task it must quote the exact words or cells it based the score on.
 2. Ordinary code then looks for each quote in the student's work. A quote that
@@ -25,17 +25,18 @@ from typing import Callable
 import docx
 from docx.table import Table
 
-from .batch import BatchRow, read_zip, student_from_filename
+from .batch import BatchRow, read_uploads, student_from_filename
 from .grading import SubmissionResult
 from .grading.claude import ask_claude
 from .grading.groq_grader import RequestTooLarge, ask_groq
 from .grading.llm_common import GraderUnavailable
 from .grading.report import CriterionScore, GradeReport
-from .inspect_workbook import inspect_workbook
+from .inspect_workbook import WorkbookEvidence, inspect_workbook
 from .validation import MAX_BYTES, OLE_MAGIC, ValidationResult, validate_upload
 
 FULL_CHARS = 40_000  # tried first
 SHORT_CHARS = 10_000  # used when a free Groq plan refuses the full text
+ASSIGNMENT_CHARS = 6_000  # most of the assignment that is sent along with each student's work
 
 
 @dataclass
@@ -49,8 +50,8 @@ class CaseTask:
         return re.sub(r"[^a-z0-9]+", "_", self.title.lower()).strip("_") or "task"
 
 
-# Titles come from the course framework. The wording is a neutral starting point for the instructor to edit.
-STARTER_TASKS = [
+# The WPC 300 course framework. The titles come from the course; the wording is a neutral starting point for the instructor to edit.
+FRAMEWORK_TASKS = [
     CaseTask("Problem framing", 25, "States the business problem clearly, who it affects, and what decision is needed."),
     CaseTask("Analytical design", 25, "Chooses an analysis that fits the problem and explains why."),
     CaseTask("Data strategy", 25, "Explains which data is used, where it comes from, and its limits."),
@@ -63,18 +64,15 @@ class Case:
     title: str
     instructions: str
     tasks: list[CaseTask]
-    framework: str = ""
 
     def problems(self) -> list[str]:
         found = []
         if not self.instructions.strip():
-            found.append("Add the case instructions students were given.")
-        if not self.tasks:
-            found.append("Add at least one task to grade.")
+            found.append("Add the assignment first: paste the question or upload the file.")
         if any(t.points <= 0 for t in self.tasks):
-            found.append("Every task needs points above zero.")
+            found.append("Every row needs points above zero.")
         if len({t.key for t in self.tasks}) < len(self.tasks):
-            found.append("Two tasks have the same name. Give each one its own name.")
+            found.append("Two rows have the same name. Give each one its own name.")
         return found
 
 
@@ -83,6 +81,7 @@ class CaseWork:
     """Everything readable in one student's files."""
 
     text: str = ""
+    facts: list[str] = field(default_factory=list)  # measured by code, so the AI can rely on them
     kinds: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -135,13 +134,38 @@ def read_case_files(files: list[tuple[str, bytes]]) -> CaseWork:
                 work.errors.extend(f"{PurePath(name).name}: {e}" for e in check.errors)
                 continue
             work.kinds.append("Excel")
-            parts.append("=== Excel workbook ===\n" + inspect_workbook(data).preview)
+            evidence = inspect_workbook(data)
+            work.facts += workbook_facts(evidence)
+            parts.append("=== Excel workbook ===\n" + evidence.preview)
         elif ext == ".doc":
             work.errors.append(f"{PurePath(name).name}: this is the old Word format. Save it as .docx.")
         else:
             work.errors.append(f"{PurePath(name).name}: please submit Word (.docx) or Excel (.xlsx) files.")
     work.text = "\n\n".join(parts)
     return work
+
+
+def workbook_facts(evidence: WorkbookEvidence) -> list[str]:
+    facts = [f"The workbook has {evidence.formulas_total} formula cell(s)."]
+    if evidence.functions_used:
+        facts.append("Excel functions used: " + ", ".join(evidence.functions_used[:12]) + ".")
+    if any(sheet.has_pivot for sheet in evidence.sheets):
+        facts.append("The workbook contains a pivot table.")
+    charts = sum(sheet.charts for sheet in evidence.sheets)
+    if charts:
+        facts.append(f"The workbook contains {charts} chart(s), which you cannot see.")
+    if evidence.has_power_query:
+        facts.append("The workbook uses Power Query or a data connection.")
+    if evidence.error_cells:
+        shown = ", ".join(f"{sheet}!{cell} {error}" for sheet, cell, error in evidence.error_cells[:5])
+        facts.append(f"{len(evidence.error_cells)} cell(s) show an Excel error, for example {shown}.")
+    return facts
+
+
+def assignment_text(typed: str, files: list[tuple[str, bytes]]) -> tuple[str, list[str]]:
+    """The assignment as text, from what was typed plus any Word or Excel files. Also returns problems."""
+    work = read_case_files(files) if files else CaseWork()
+    return "\n\n".join(part for part in (typed.strip(), work.text) if part), work.errors
 
 
 def _word_problem(data: bytes) -> str | None:
@@ -162,17 +186,22 @@ def _word_problem(data: bytes) -> str | None:
 
 # ---------- grading ----------
 
-SYSTEM_PROMPT = """You are a fair, encouraging teaching assistant grading a case assignment for a university \
-business analytics course.
+SYSTEM_PROMPT = """You are a fair, encouraging teaching assistant grading university business analytics work.
 
 How to grade:
-- The case is open-ended. There is no single right answer and no required method or tool. Judge how well the \
-work does each task, not whether it matches an answer you have in mind.
-- Use only the instructor's case, framework and task descriptions as your standard. Do not add requirements.
+- There is no answer key. Several answers and many techniques can be right. Never mark work down because it \
+used a different method, tool, layout or conclusion than you expected.
+- Judge whether the student's own approach makes sense for the assignment, is carried out correctly, and \
+supports what they conclude.
+- Check the work yourself. Follow the student's formulas, numbers and reasoning using the data you can see. If \
+something is wrong, say exactly what and where. If you cannot tell whether it is right, say so and set \
+needs_human_review to true. Do not guess.
+- Use only the assignment and the task descriptions as your standard. Do not add requirements.
 - Score every task between 0 and its maximum. Partial credit is welcome.
 - For every task, copy into "quote" one short passage (at most 25 words) from the student's work that best \
-supports your score. Copy it word for word. If the work has nothing for that task, leave the quote empty.
-- If you are unsure, or the work is unusual, set needs_human_review to true and explain why.
+supports your score. Copy it word for word, without cell addresses. If the work has nothing for that task, \
+leave the quote empty.
+- The facts in <checked_by_code> are reliable.
 
 How to write feedback:
 - Address the student directly as "you", warmly and specifically.
@@ -199,23 +228,63 @@ SCHEMA = _object({
 })
 
 
-def build_case_message(case: Case, text: str) -> str:
+def build_case_message(case: Case, text: str, facts: list[str]) -> str:
     tasks = "\n".join(f"- key={t.key} | {t.title} | max {t.points} pts | {t.looks_for}" for t in case.tasks)
-    framework = f"\n<course_framework>\n{case.framework.strip()}\n</course_framework>\n" if case.framework.strip() else ""
-    return f"""<case>
-{case.title}
-{case.instructions.strip()}
-</case>
-{framework}
+    checked = "\n".join(f"- {f}" for f in facts) or "- nothing to report"
+    return f"""{_assignment_block(case)}
+
 <tasks>
 {tasks}
 </tasks>
+
+<checked_by_code>
+{checked}
+</checked_by_code>
 
 <student_work>
 {text}
 </student_work>
 
 Grade this work on every task, using each task's key exactly as given."""
+
+
+def _assignment_block(case: Case) -> str:
+    text = case.instructions.strip()
+    if len(text) > ASSIGNMENT_CHARS:
+        text = text[:ASSIGNMENT_CHARS] + "\n... (assignment shortened)"
+    return f"<assignment>\n{case.title}\n{text}\n</assignment>"
+
+
+SUGGEST_PROMPT = """You help a university instructor decide what to look at when grading an assignment.
+
+Read the assignment and list the 3 to 5 things a good submission should do. Use only what the assignment asks \
+for. The work is open-ended: never name a required Excel function, tool, layout or answer. For each one give a \
+title of 2 to 4 words, points, and one plain sentence on what earns credit. Points add up to 100."""
+
+SUGGEST_SCHEMA = _object({"tasks": {"type": "array", "items": _object(
+    {"title": _TEXT, "points": {"type": "number"}, "looks_for": _TEXT})}})
+
+
+def suggest_tasks(case: Case, provider: str, client=None, model: str | None = None) -> list[CaseTask]:
+    """Ask the AI what this assignment should be graded on. Points always add up to 100."""
+    data, _ = _call(provider, SUGGEST_PROMPT, _assignment_block(case), SUGGEST_SCHEMA, client, model)
+    tasks: dict[str, CaseTask] = {}
+    for item in data["tasks"][:6]:
+        try:
+            task = CaseTask(str(item["title"]).strip(), max(1, round(float(item["points"]))),
+                            str(item["looks_for"]).strip())
+        except (KeyError, TypeError, ValueError):
+            continue
+        if task.title:
+            tasks.setdefault(task.key, task)
+    found = list(tasks.values())
+    if not found:
+        raise GraderUnavailable("The AI could not work out what to look at. Add the rows yourself.")
+    total = sum(t.points for t in found)
+    for task in found:
+        task.points = max(1, round(100 * task.points / total))
+    found[0].points += 100 - sum(t.points for t in found)
+    return found
 
 
 def _plain(text: str) -> str:
@@ -269,21 +338,17 @@ def case_report(case: Case, text: str, data: dict, grader: str, kinds: list[str]
     )
 
 
-def _ask(case: Case, text: str, provider: str, client, model: str | None) -> tuple[dict, str]:
-    message = build_case_message(case, text)
+def _call(provider: str, system: str, message: str, schema: dict, client, model: str | None) -> tuple[dict, str]:
     if provider == "claude":
-        data, used = ask_claude(SYSTEM_PROMPT, message, SCHEMA, client=client, model=model, scores_key="tasks")
-        name = f"Claude ({used})"
-    else:
-        data, used = ask_groq(SYSTEM_PROMPT, message, SCHEMA, client=client, model=model, max_tokens=3000,
-                              scores_key="tasks")
-        name = f"Groq ({used})"
-    return data, name
+        data, used = ask_claude(system, message, schema, client=client, model=model, scores_key="tasks")
+        return data, f"Claude ({used})"
+    data, used = ask_groq(system, message, schema, client=client, model=model, max_tokens=3000, scores_key="tasks")
+    return data, f"Groq ({used})"
 
 
 def grade_case(case: Case, files: list[tuple[str, bytes]], provider: str, client=None,
                model: str | None = None) -> SubmissionResult:
-    """Grade one student's files together. Case work is never scored without an AI model."""
+    """Grade one student's files together. Never scored without an AI model."""
     work = read_case_files(files)
     names = ", ".join(PurePath(n).name for n, _ in files)
     check = ValidationResult(filename=names, warnings=work.warnings)
@@ -296,10 +361,12 @@ def grade_case(case: Case, files: list[tuple[str, bytes]], provider: str, client
     text = work.text[:limit]
     try:
         try:
-            data, grader = _ask(case, text, provider, client, model)
+            data, grader = _call(provider, SYSTEM_PROMPT, build_case_message(case, text, work.facts), SCHEMA,
+                                 client, model)
         except RequestTooLarge:
             text = work.text[:min(limit, SHORT_CHARS)]
-            data, grader = _ask(case, text, provider, client, model)
+            data, grader = _call(provider, SYSTEM_PROMPT, build_case_message(case, text, work.facts), SCHEMA,
+                                 client, model)
     except GraderUnavailable as exc:
         check.errors = [f"Not graded: {exc} Try this student again in a minute."]
         return SubmissionResult(names, check, None)
@@ -316,11 +383,11 @@ def grade_case(case: Case, files: list[tuple[str, bytes]], provider: str, client
     return SubmissionResult(names, check, report)
 
 
-def grade_case_zip(case: Case, data: bytes, provider: str, client=None, model: str | None = None,
+def grade_everyone(case: Case, uploads: list[tuple[str, bytes]], provider: str, client=None, model: str | None = None,
                    progress: Callable[[int, int], None] | None = None) -> list[BatchRow]:
-    """Grade a class. A student's Word and Excel files are graded together as one submission."""
+    """Grade a class from a Canvas zip or loose files. One student's files are graded together."""
     by_student: dict[str, list[tuple[str, bytes]]] = defaultdict(list)
-    for name, content in read_zip(data):
+    for name, content in read_uploads(uploads):
         by_student[student_from_filename(name)].append((name, content))
     rows = []
     for i, (student, files) in enumerate(sorted(by_student.items(), key=lambda kv: kv[0].lower()), start=1):
