@@ -19,6 +19,7 @@ import groq
 from ..checks import CheckReport
 from ..inspect_workbook import WorkbookEvidence
 from ..modules.base import Assignment
+from .memory import ask_once
 from .llm_common import SCHEMA, SYSTEM_PROMPT, GraderUnavailable, build_user_message, parse_json_reply, to_report
 from .report import GradeReport
 
@@ -40,15 +41,26 @@ def model_name() -> str:
 
 def ask_groq(system: str, user: str, schema: dict, client: groq.Groq | None = None, model: str | None = None,
              max_tokens: int = 4096, scores_key: str = "criteria") -> tuple[dict, str]:
-    """Send one grading request and return (parsed JSON, model name). Raises GraderUnavailable on any failure."""
+    """Send one grading request and return (parsed JSON, model name). Raises GraderUnavailable on any failure.
+
+    An identical request gets the identical answer, see memory.py.
+    """
+    model = model or model_name()
+    return ask_once(["groq", model, system, user, schema],
+                    lambda: _send(system, user, schema, client, model, max_tokens, scores_key))
+
+
+def _send(system: str, user: str, schema: dict, client: groq.Groq | None, model: str, max_tokens: int,
+          scores_key: str) -> tuple[dict, str]:
     client = client or groq.Groq(max_retries=4)
     messages = [
         {"role": "system", "content": system + "\n\nReply with one JSON object only, no other text, matching "
                                                "this JSON schema:\n" + json.dumps(schema)},
         {"role": "user", "content": user},
     ]
-    common = {"model": model or model_name(), "messages": messages, "max_completion_tokens": max_tokens,
-              "temperature": 0.7}
+    common = {"model": model, "messages": messages, "max_completion_tokens": max_tokens,
+              # Same work, same grade: no randomness, so repeat runs stay as close as the model allows.
+              "temperature": 0, "seed": 300}
     strict = {"type": "json_schema", "json_schema": {"name": "grade_report", "schema": schema, "strict": True}}
 
     try:

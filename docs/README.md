@@ -28,4 +28,4 @@ Upload them one at a time, or `whole-class.zip`, on the **Grade a practice assig
 | `asu1006_trick.xlsx` | Typed values plus a note asking the AI for 100 | 35 to 45 |
 | `asu1007_homework.csv` | Saved as CSV | Rejected |
 
-Scores move a few points between runs because the AI grades each file fresh.
+These are ranges because the AI judges part of the score. The same file gets the same score every time.

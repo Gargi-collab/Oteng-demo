@@ -9,6 +9,7 @@ import anthropic
 from ..checks import CheckReport
 from ..inspect_workbook import WorkbookEvidence
 from ..modules.base import Assignment
+from .memory import ask_once
 from .llm_common import SCHEMA, SYSTEM_PROMPT, GraderUnavailable, build_user_message, parse_json_reply, to_report
 from .report import GradeReport
 
@@ -22,11 +23,21 @@ def is_configured() -> bool:
 
 def ask_claude(system: str, user: str, schema: dict, client: anthropic.Anthropic | None = None,
                model: str | None = None, scores_key: str = "criteria") -> tuple[dict, str]:
-    """Send one grading request and return (parsed JSON, model name). Raises GraderUnavailable on any failure."""
+    """Send one grading request and return (parsed JSON, model name). Raises GraderUnavailable on any failure.
+
+    An identical request gets the identical answer, see memory.py.
+    """
+    model = model or os.environ.get("CLAUDE_MODEL", DEFAULT_MODEL)
+    return ask_once(["claude", model, system, user, schema],
+                    lambda: _send(system, user, schema, client, model, scores_key))
+
+
+def _send(system: str, user: str, schema: dict, client: anthropic.Anthropic | None, model: str,
+          scores_key: str) -> tuple[dict, str]:
     client = client or anthropic.Anthropic()
     try:
         response = client.beta.messages.create(
-            model=model or os.environ.get("CLAUDE_MODEL", DEFAULT_MODEL),
+            model=model,
             max_tokens=16000,
             system=system,
             messages=[{"role": "user", "content": user}],

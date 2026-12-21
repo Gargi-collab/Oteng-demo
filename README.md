@@ -14,7 +14,7 @@ Instructors can also grade a whole class from a single zip file.
 |---|---|
 | Students can submit Excel | Students submit on Canvas. The instructor uploads the class zip, or single files. |
 | Validation check that it was submitted in Excel | `excel_coach/validation.py` rejects CSV, old `.xls`, Numbers, PDFs, renamed files and password-protected files, each with a plain-English fix. |
-| Agent should not be deterministic | The grader judges results, not one method, so VLOOKUP, XLOOKUP, INDEX/MATCH, SUMIFS, pivots or Power Query can all earn full marks. Feedback is written fresh by an AI model each time. |
+| Agent should not be deterministic | The grader judges results, not one method, so VLOOKUP, XLOOKUP, INDEX/MATCH, SUMIFS, pivots or Power Query can all earn full marks. An AI model writes the feedback. The same work always gets the same score. |
 | Open-ended, do not tell them to use a pivot table | Prompts describe a business question only. A test makes sure no prompt ever names a function. |
 | Synthetic data that works with VLOOKUP, XLOOKUP, INDEX/MATCH | Module 2 generates two related tables in three business scenarios (retail, HR, logistics), including a few unmatched codes to test error handling. |
 | Depends on the module | Modules are plug-ins. Module 2 (combining tables) and Module 3 (summarizing a large table) are included. |
@@ -100,7 +100,7 @@ marks. The question and the students are made up and are not course content.
 
 Expected results with the AI off: the VLOOKUP and XLOOKUP students score about 97, INDEX/MATCH with visible
 `#N/A` errors about 82, pasted values about 45, wrong math under 40, and the CSV is rejected with an
-explanation. With the AI on, scores move by a few points.
+explanation. With the AI on, scores differ by a few points from these.
 
 ## Files from Canvas
 
@@ -142,6 +142,7 @@ Rules enforced by code, whatever the AI says:
   on the same list.
 - The AI must quote the student's own words for every score, and code checks that each quote is really there. A
   missing or invented quote marks the submission "needs review".
+- The AI picks one of five levels for each task (none, weak, partial, good, full) and code turns it into points.
 - Code also counts formulas, functions, errors and pivots, and gives those facts to the AI.
 - If the AI is off or fails, there is no score at all rather than a guess.
 
@@ -169,6 +170,14 @@ excel_coach/
   samples.py                   Realistic fake submissions for demos and tests
 tests/                         pytest suite (no network needed)
 ```
+
+## Same work, same grade
+
+An identical request always gets the identical answer (`grading/memory.py`): same work, assignment, grading list
+and model means exactly the same score and feedback, however often it is graded and whoever hands it in. The
+kept answers live in the running app's memory, so a restart clears them. After a restart the AI grades afresh
+with its randomness off, which is close but not guaranteed to match. The downloaded gradebook is the official
+record.
 
 ## Assignment codes
 

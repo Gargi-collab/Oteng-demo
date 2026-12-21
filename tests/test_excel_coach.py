@@ -19,6 +19,13 @@ from excel_coach.validation import validate_upload
 from excel_coach.workbooks import csv_bundle, starter_workbook
 
 
+@pytest.fixture(autouse=True)
+def fresh_memory():
+    from excel_coach.grading.memory import forget_all
+
+    forget_all()
+
+
 # ---------- generation ----------
 
 def test_same_seed_same_assignment():
@@ -231,6 +238,7 @@ def test_groq_grader_uses_strict_schema_and_shortens_dump(m2, monkeypatch):
     report = grade_with_groq(m2, ev, checks, client=client)
     sent = client.calls[0]
     assert sent["model"] == "openai/gpt-oss-120b"
+    assert sent["temperature"] == 0 and sent["seed"]  # repeat runs should agree
     assert sent["response_format"]["json_schema"]["strict"] is True
     assert "shortened to fit" in sent["messages"][1]["content"]
     assert report.total == 10 * len(m2.rubric) and report.grader.startswith("Groq")
@@ -354,10 +362,10 @@ def test_generous_model_is_limited_when_nothing_is_correct(m2):
 
 # ---------- case grading (with a stand-in client, no network) ----------
 
-def _case_reply(quotes, points=20, **extra):
+def _case_reply(quotes, level="good", **extra):
     from excel_coach.cases import FRAMEWORK_TASKS
 
-    return json.dumps({"tasks": [{"key": t.key, "quote": q, "points": points, "comment": "ok"}
+    return json.dumps({"tasks": [{"key": t.key, "quote": q, "level": level, "comment": "ok"}
                                  for t, q in zip(FRAMEWORK_TASKS, quotes)],
                        "summary": "s", "strengths": [], "next_steps": [], "needs_human_review": False,
                        "review_reason": "", **extra})
@@ -367,7 +375,7 @@ def test_case_zip_combines_word_and_excel_per_student():
     from excel_coach.case_samples import SAMPLE_CASE, sample_case_zip
     from excel_coach.cases import grade_everyone
 
-    client = FakeGroq(_case_reply(["", "", "", ""], points=0))
+    client = FakeGroq(_case_reply(["", "", "", ""], level="none"))
     rows = grade_everyone(SAMPLE_CASE, [("class.zip", sample_case_zip())], "groq", client)
     assert [r.student for r in rows] == ["shortshay", "strongsam", "trickytaylor"]
     assert rows[1].result.report.method_detected == "Word + Excel"
@@ -381,9 +389,9 @@ def test_case_quotes_are_checked_against_the_work():
     from excel_coach.cases import grade_case
 
     real = "They should do more marketing on social media"
-    client = FakeGroq(_case_reply([real, "a forecast with 95% confidence", "", real], points=99))
+    client = FakeGroq(_case_reply([real, "a forecast with 95% confidence", "", real], level="full"))
     report = grade_case(SAMPLE_CASE, [("w.docx", _word(WEAK))], "groq", client).report
-    assert all(c.points == 25 for c in report.criteria)  # never above the maximum
+    assert all(c.points == 25 for c in report.criteria)  # full marks, worked out by code
     assert "Based on" in report.criteria[0].comment and "not found" in report.criteria[1].comment
     assert report.needs_review
     assert "quote not found for Analytical design" in report.review_reason
@@ -441,7 +449,7 @@ def test_grading_any_assignment_uses_facts_and_no_answer_key(m2):
     from excel_coach.case_samples import SAMPLE_CASE
     from excel_coach.cases import grade_everyone
 
-    client = FakeGroq(_case_reply(["", "", "", ""], points=0))
+    client = FakeGroq(_case_reply(["", "", "", ""], level="none"))
     rows = grade_everyone(SAMPLE_CASE, [("a_1_2_x.xlsx", lookup_submission(m2, "indexmatch"))], "groq", client)
     system, user = (m["content"] for m in client.calls[0]["messages"])
     assert "There is no answer key" in system and "different method" in system
@@ -462,6 +470,39 @@ def test_broken_zip_is_explained():
 
     with pytest.raises(ValueError, match="could not be opened"):
         read_uploads([("class.zip", b"nope")])
+
+
+def test_same_work_always_gets_exactly_the_same_score():
+    from excel_coach.case_samples import SAMPLE_CASE, WEAK, _word
+    from excel_coach.cases import Case, grade_case
+
+    work = _word(WEAK)
+    moody = [FakeGroq(_case_reply(["coffee"] * 4, level=level)) for level in ("weak", "full", "none", "good")]
+    first = grade_case(SAMPLE_CASE, [("ann_1_2_x.docx", work)], "groq", moody[0]).report
+    # Graded again, and handed in by someone else under another name: the changed mind never matters.
+    for client, name in zip(moody[1:], ("ann_1_2_x.docx", "bob_3_4_y.docx", "cy_5_6_z.docx")):
+        again = grade_case(SAMPLE_CASE, [(name, work)], "groq", client).report
+        assert again == first and not client.calls
+    # A different grading list is a new question, so it is graded fresh.
+    other = Case("", SAMPLE_CASE.instructions, SAMPLE_CASE.tasks[:2])
+    assert grade_case(other, [("ann_1_2_x.docx", work)], "groq", moody[1]).report.total == 50
+    assert len(moody[1].calls) == 1
+
+
+def test_failed_grading_is_not_kept():
+    from excel_coach.case_samples import SAMPLE_CASE, WEAK, _word
+    from excel_coach.cases import grade_case
+
+    files = [("a.docx", _word(WEAK))]
+    assert grade_case(SAMPLE_CASE, files, "groq", FakeGroq("{", finish="length")).report is None
+    assert grade_case(SAMPLE_CASE, files, "groq", FakeGroq(_case_reply(["coffee"] * 4))).report.total == 75
+
+
+def test_practice_assignments_also_keep_their_score(m2):
+    data = lookup_submission(m2, "vlookup")
+    one = grade_submission(m2, "a.xlsx", data, provider="groq", client=FakeGroq(json.dumps(_payload(m2.rubric, 5))))
+    two = grade_submission(m2, "b.xlsx", data, provider="groq", client=FakeGroq(json.dumps(_payload(m2.rubric, 9))))
+    assert one.report.total == two.report.total
 
 
 # ---------- screens ----------
